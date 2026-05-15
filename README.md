@@ -230,8 +230,8 @@ PRs should keep the script self-contained — single file, no new external depen
 
 ```
 htaudit/
-├── htaudit.sh           # Linux (POSIX-ish bash, 1800+ lines, no external deps)
-├── htaudit.ps1          # Windows (PowerShell 5.1+, ~1400 lines, no modules)
+├── htaudit.sh           # Linux (POSIX-ish bash, 1600+ lines, no external deps)
+├── htaudit.ps1          # Windows (PowerShell 5.1+, ~1100 lines, no modules)
 ├── LICENSE              # MIT
 └── README.md            # this file
 ```

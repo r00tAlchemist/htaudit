@@ -1,23 +1,10 @@
 #!/usr/bin/env bash
 #
-# htaudit.sh — Linux host telemetry auditor
+# htaudit.sh — Linux host telemetry auditor.
 #
-# Part of the htaudit project (Phase 2 — Linux).
-#
-# Read-only audit utility. Enumerates SIEM agents, log forwarders, auditd,
-# eBPF-based monitoring, scheduled jobs, cloud telemetry agents, and active
-# outbound connections to typical SIEM ports. Designed for red team recon
-# (understand what observes your activity before escalation) and blue team
-# inventory (audit monitoring coverage).
-#
-# Genre reference: linpeas.sh. One self-contained file, bash + coreutils
-# only, no external dependencies, no network egress, no system mutation,
-# plain text output, no ANSI colors.
-#
-# Usage:
-#   ./htaudit.sh [OPTIONS]
-#   curl -fsSL https://.../htaudit.sh | bash
-#   curl -fsSL https://.../htaudit.sh | bash -s -- --mode stealth
+# Read-only audit of EDR / SIEM agents, log forwarders, auditd, eBPF-based
+# monitoring, scheduled jobs, outbound SIEM-port connections, and cloud
+# telemetry agents. Bash + coreutils, no external dependencies.
 #
 
 set -o nounset
@@ -35,35 +22,24 @@ readonly MODE_STEALTH='stealth'
 readonly MODE_STANDARD='standard'
 readonly MODE_FULL='full'
 
-# Detector slugs (also the order in which they run)
 readonly ALL_DETECTORS='classic_agents syslog_forwarding auditd ebpf_monitoring scheduled_jobs network_conns cloud_agents'
 
-# Capability bit numbers (subset we care about, from linux/capability.h)
+# Capability bit numbers from linux/capability.h.
 readonly CAP_SYS_PTRACE_BIT=19
 readonly CAP_NET_ADMIN_BIT=12
 readonly CAP_SYS_ADMIN_BIT=21
 readonly CAP_PERFMON_BIT=38
 readonly CAP_BPF_BIT=39
 
-# SIEM / observability ports we flag in network_conns. Kept as a readable
-# constant for documentation; the live check lives in is_siem_port().
+# Documentation only — live port check lives in is_siem_port().
 readonly SIEM_PORTS='514 601 1514 1515 5044 5985 5986 6514 8089 9200 9243 9997 24224 2003 4317 4318'
 
-# Section header width
 readonly SECTION_WIDTH=60
-
-# ═════════════════════════════════════════════════════════════════════════
-# Runtime configuration (mutable via params)
-# ═════════════════════════════════════════════════════════════════════════
 
 MODE="$MODE_STANDARD"
 
-# ═════════════════════════════════════════════════════════════════════════
-# Context state (populated by detect_environment / detect_capabilities)
-# ═════════════════════════════════════════════════════════════════════════
-
-CTX_ENV='host'                  # 'host' or 'container'
-CTX_RUNTIME='none'              # docker | containerd | kubernetes | podman | lxc | none
+CTX_ENV='host'
+CTX_RUNTIME='none'
 CTX_INIT_COMM='unknown'
 CTX_PID_NS_ISOLATED='unknown'
 CTX_CAP_EFF_HEX='0'
@@ -72,13 +48,13 @@ CTX_CAP_BPF='no'
 CTX_CAP_NET_ADMIN='no'
 CTX_CAP_PERFMON='no'
 CTX_CAP_SYS_PTRACE='no'
-CTX_SECCOMP_MODE='disabled'     # disabled | strict | filter
+CTX_SECCOMP_MODE='disabled'
 CTX_BPF_MOUNT='no'
 CTX_DEBUGFS_MOUNT='no'
 CTX_HOST_PROC='no'
 
 # ═════════════════════════════════════════════════════════════════════════
-# Banner
+# Banner / output helpers
 # ═════════════════════════════════════════════════════════════════════════
 
 print_banner() {
@@ -92,10 +68,6 @@ print_banner() {
     printf '\n'
 }
 
-# ═════════════════════════════════════════════════════════════════════════
-# Output helpers
-# ═════════════════════════════════════════════════════════════════════════
-
 print_info() {
     printf '[i] %s\n' "$1"
 }
@@ -105,16 +77,14 @@ print_warn() {
 }
 
 print_dbg() {
-    # Debug output is opt-in via the HTAUDIT_DEBUG env var to keep the CLI
-    # surface minimal (no --verbose flag).
+    # Opt-in via HTAUDIT_DEBUG=1.
     [ -n "${HTAUDIT_DEBUG:-}" ] || return 0
     printf '[v] %s\n' "$1" >&2
 }
 
-# Render a section header: "═══ NAME ═════════════…" padded to SECTION_WIDTH.
 print_section() {
     local name="$1"
-    local consumed=$(( 4 + ${#name} + 1 ))   # "═══ " + name + " "
+    local consumed=$(( 4 + ${#name} + 1 ))
     local fill_len=$(( SECTION_WIDTH - consumed ))
     [ "$fill_len" -lt 0 ] && fill_len=0
     local fill=''
@@ -126,14 +96,7 @@ print_section() {
     printf '\n═══ %s %s\n\n' "$name" "$fill"
 }
 
-# print_finding <SEV> <title> [evidence_line ...]
-#
-# Renders:
-#   [SEV]    title
-#            ├─ evidence_1
-#            └─ evidence_N
-#
-# Pads severity tag to 9 chars so titles line up with the tree column.
+# Pad severity tag to 9 chars so titles align with the tree column.
 print_finding() {
     local sev="$1"
     local title="$2"
@@ -141,9 +104,9 @@ print_finding() {
 
     local pad
     case "$sev" in
-        HIGH) pad='   ' ;;   # 3 spaces  -> "[HIGH]   " = 9 chars
-        MED)  pad='    ' ;;  # 4 spaces  -> "[MED]    " = 9 chars
-        LOW)  pad='    ' ;;  # 4 spaces  -> "[LOW]    " = 9 chars
+        HIGH) pad='   ' ;;
+        MED)  pad='    ' ;;
+        LOW)  pad='    ' ;;
         *)    pad='    ' ;;
     esac
 
@@ -168,9 +131,7 @@ print_finding() {
 # Predicate helpers
 # ═════════════════════════════════════════════════════════════════════════
 
-# Native /proc/self/status reader. Reads the real UID from the "Uid:" line.
-# /proc/self is implicit per-process state — every program touches it; the
-# read does not fingerprint us the way `id` / `whoami` execs do.
+# Real UID from /proc/self/status — no `id` / `whoami` exec.
 get_self_uid() {
     local line uid
     if [ -r /proc/self/status ]; then
@@ -189,8 +150,7 @@ get_self_uid() {
     printf '0'
 }
 
-# Look up username for a given UID by parsing /etc/passwd line-by-line.
-# CAUTION: /etc/passwd reads can show up in user-enumeration detection rules.
+# CAUTION: /etc/passwd reads show up in user-enumeration detection rules.
 # Callers must gate this behind a non-stealth check.
 get_username_for_uid() {
     local target_uid="$1"
@@ -206,8 +166,8 @@ get_username_for_uid() {
     printf '?'
 }
 
-# Read /etc/hostname directly. Skip in stealth — even this file read shows
-# up in host-fingerprinting detection rules.
+# CAUTION: /etc/hostname reads show up in host-fingerprint detection rules.
+# Callers must gate this behind a non-stealth check.
 get_hostname_native() {
     local hn=''
     if [ -r /etc/hostname ]; then
@@ -216,7 +176,6 @@ get_hostname_native() {
     printf '%s' "${hn:-unknown}"
 }
 
-# True if our real UID is 0. Uses /proc/self/status, no exec.
 is_root() {
     [ "$(get_self_uid)" = '0' ]
 }
@@ -241,7 +200,6 @@ is_in_container() {
     [ "$CTX_ENV" = 'container' ]
 }
 
-# Comma-list contains element (POSIX-style)
 list_contains() {
     local list="$1"
     local needle="$2"
@@ -252,19 +210,16 @@ list_contains() {
 }
 
 # ═════════════════════════════════════════════════════════════════════════
-# /proc-based primitives
+# /proc primitives — no `ps` / `pgrep`.
 # ═════════════════════════════════════════════════════════════════════════
 
-# Find PIDs whose /proc/PID/comm matches a regex.
-# Output: one PID per line (may be empty).
-# This avoids relying on `ps` so it works in stealth mode.
+# One PID per line for each /proc/PID/comm matching the regex.
 pids_by_comm_regex() {
     local regex="$1"
     local pid_dir
     local comm
     for pid_dir in /proc/[0-9]*; do
         [ -r "$pid_dir/comm" ] || continue
-        # `read -r` is fast and avoids subshells.
         if read -r comm < "$pid_dir/comm" 2>/dev/null; then
             if printf '%s' "$comm" | grep -Eq "$regex"; then
                 printf '%s\n' "${pid_dir##*/}"
@@ -273,7 +228,7 @@ pids_by_comm_regex() {
     done
 }
 
-# Return the command line of a PID with NULs replaced by spaces.
+
 cmdline_of() {
     local pid="$1"
     [ -r "/proc/${pid}/cmdline" ] || return 1
@@ -281,7 +236,6 @@ cmdline_of() {
     printf '\n'
 }
 
-# Return the kernel-level comm (truncated process name) of a PID.
 comm_of() {
     local pid="$1"
     [ -r "/proc/${pid}/comm" ] || { printf 'unknown\n'; return; }
@@ -290,7 +244,6 @@ comm_of() {
     printf '%s\n' "${c:-unknown}"
 }
 
-# Return the resolved exe path of a PID (best-effort).
 exe_of() {
     local pid="$1"
     local link
@@ -299,18 +252,12 @@ exe_of() {
     printf '%s\n' "$link"
 }
 
-# True if a systemd service unit has at least one process attached.
-# Native — no `systemctl` dependency. We probe well-known cgroup paths:
-#   cgroup v2 unified:  /sys/fs/cgroup/system.slice/<unit>/cgroup.procs
-#   cgroup v1:          /sys/fs/cgroup/systemd/system.slice/<unit>/cgroup.procs
-# If `cgroup.procs` is readable and contains any PID, the unit is active.
-# cgroup pseudo-files always report size 0, so we must actually read them
-# instead of using `test -s`.
+# Service-active probe via cgroup.procs — no systemctl dependency.
+# cgroup pseudo-files always report size 0, so we must actually read.
 service_is_active() {
     local unit="$1"
     is_stealth && return 1
 
-    # Normalize: append .service if no recognized suffix.
     case "$unit" in
         *.service|*.socket|*.timer|*.target|*.mount|*.scope) ;;
         *) unit="${unit}.service" ;;
@@ -334,12 +281,9 @@ service_is_active() {
 # ═════════════════════════════════════════════════════════════════════════
 
 detect_environment() {
-    print_dbg 'detecting environment (host vs container)'
-
     local in_container=0
     local runtime='none'
 
-    # Explicit markers.
     if [ -f /.dockerenv ]; then
         in_container=1
         runtime='docker'
@@ -349,7 +293,6 @@ detect_environment() {
         [ "$runtime" = 'none' ] && runtime='podman'
     fi
 
-    # cgroup hints (works both for v1 and v2).
     if [ -r /proc/1/cgroup ]; then
         if grep -qaE 'docker|kubepods|lxc|containerd|crio|libpod' /proc/1/cgroup; then
             in_container=1
@@ -369,13 +312,11 @@ detect_environment() {
         fi
     fi
 
-    # Kubernetes is also strongly signalled by this env var.
     if [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; then
         in_container=1
         runtime='kubernetes'
     fi
 
-    # PID 1 sanity: on real hosts it is systemd/init/openrc-init.
     local init_comm='unknown'
     if [ -r /proc/1/comm ]; then
         read -r init_comm < /proc/1/comm 2>/dev/null || init_comm='unknown'
@@ -383,23 +324,14 @@ detect_environment() {
     CTX_INIT_COMM="$init_comm"
 
     case "$init_comm" in
-        systemd|init|openrc-init|runit|s6-svscan)
-            : ;;  # plausible host init
-        *)
-            # Anything else inside PID 1 strongly suggests a container.
-            in_container=1
-            ;;
+        systemd|init|openrc-init|runit|s6-svscan) : ;;
+        *) in_container=1 ;;
     esac
 
-    # overlayfs as the root mount strongly implies a container.
-    # /proc/self/mountinfo line format (man 5 proc):
-    #   <id> <par> <maj>:<min> <root> <mp> <opts> <optional fields> - <fst> <src> <super-opts>
-    # Optional fields between $6 and ' - ' make column counting unreliable,
-    # so we split on the ' - ' separator: $5 of the left half is the mount
-    # point, $1 of the right half is the filesystem type. We only flag a
-    # container when the ROOT mount itself is overlay — bare 'overlay
-    # anywhere' is too aggressive (Mint, Ubuntu, etc. mount various overlay
-    # FS for snap / flatpak / systemd unit credentials on the host).
+    # Container only when ROOT mount is overlay — bare 'overlay anywhere'
+    # is too aggressive (host distros mount overlay for snap / flatpak /
+    # systemd unit credentials). /proc/self/mountinfo has optional fields
+    # between field 6 and the ' - ' separator, so we split on ' - ' first.
     if [ -r /proc/self/mountinfo ]; then
         if awk -F' - ' '
             NF >= 2 {
@@ -421,11 +353,8 @@ detect_environment() {
         CTX_RUNTIME='none'
     fi
 
-    # PID namespace isolation heuristic: count visible PIDs vs init.
-    # On a host you see hundreds of PIDs; in a pod often a handful.
     local pid_count=0
     if [ -d /proc ]; then
-        # /proc/[0-9]*/comm globbing — fast, no fork.
         local p
         for p in /proc/[0-9]*; do
             [ -d "$p" ] && pid_count=$(( pid_count + 1 ))
@@ -435,26 +364,20 @@ detect_environment() {
     if [ "$pid_count" -le 10 ] && is_in_container; then
         CTX_PID_NS_ISOLATED='yes'
     elif is_in_container; then
-        CTX_PID_NS_ISOLATED='no'   # we can see host PIDs
+        CTX_PID_NS_ISOLATED='no'
     else
         CTX_PID_NS_ISOLATED='n/a'
     fi
 }
 
-# Decode CapEff bitmap and populate CTX_CAP_* flags.
-# CapEff is rendered as a hex string in /proc/self/status. Bits map to
-# capability numbers (CAP_SYS_ADMIN=21, CAP_BPF=39, …). For bits <= 30 a
-# 32-bit signed shift would suffice, but CAP_BPF=39 and CAP_PERFMON=38
+# Decode CapEff bitmap into CTX_CAP_* flags. CAP_BPF=39 and CAP_PERFMON=38
 # require us to manipulate the high half.
+# Bash arithmetic is 64-bit on every platform we target, so 0x-prefixed
+# shifts work directly for CAP_BPF=39 / CAP_PERFMON=38.
 cap_has_bit() {
     local hex="$1"
     local bit="$2"
-
-    # Bash arithmetic is 64-bit on practically every platform we target,
-    # so a direct (( … & (1 << bit) )) works once we strip 0x.
     local stripped="${hex#0x}"
-    # Strip leading zeroes (printf %d won't accept giant unprefixed hex
-    # in some builds; use 0x form).
     if (( (0x${stripped} >> bit) & 1 )); then
         return 0
     fi
@@ -462,8 +385,6 @@ cap_has_bit() {
 }
 
 detect_capabilities() {
-    print_dbg 'detecting capabilities, seccomp, mounts'
-
     local cap_eff='0'
     local seccomp_val=0
 
@@ -473,7 +394,7 @@ detect_capabilities() {
             case "$line" in
                 CapEff:*)
                     cap_eff="${line#CapEff:}"
-                    cap_eff="${cap_eff#"${cap_eff%%[![:space:]]*}"}"   # ltrim
+                    cap_eff="${cap_eff#"${cap_eff%%[![:space:]]*}"}"
                     ;;
                 Seccomp:*)
                     seccomp_val="${line#Seccomp:}"
@@ -497,7 +418,6 @@ detect_capabilities() {
         *) CTX_SECCOMP_MODE="unknown($seccomp_val)" ;;
     esac
 
-    # Mount points of interest.
     if [ -d /sys/fs/bpf ]; then
         if grep -qa ' /sys/fs/bpf ' /proc/self/mountinfo 2>/dev/null; then
             CTX_BPF_MOUNT='yes'
@@ -538,7 +458,6 @@ print_context() {
     print_info "/sys/fs/bpf:        $( [ "$CTX_BPF_MOUNT" = 'yes' ] && printf 'mounted' || printf 'not mounted' )"
     print_info "debugfs:            $( [ "$CTX_DEBUGFS_MOUNT" = 'yes' ] && printf 'mounted' || printf 'not mounted' )"
 
-    # Warnings about reduced visibility.
     if is_in_container && [ "$CTX_CAP_BPF" != 'yes' ] && [ "$CTX_CAP_SYS_ADMIN" != 'yes' ]; then
         print_warn 'eBPF detection will be limited to indirect indicators'
     fi
@@ -548,23 +467,13 @@ print_context() {
 }
 
 # ═════════════════════════════════════════════════════════════════════════
-# detect_classic_agents
+# Detectors
 # ═════════════════════════════════════════════════════════════════════════
 
-# Helper: emit ONE finding PER SIGNAL (no aggregation, no count-based scoring).
-# Each signal type has its own inherent severity:
-#   running process / loaded kernel module / active service → HIGH (it's live now)
-#   install path / config file → MED (installed, may be inactive leftover)
-#
-# Args:
-#   name           — product name
-#   pids           — newline-separated PIDs (may be empty)
-#   path_hits      — newline-separated existing paths (may be empty)
-#   svc_active     — yes|no  (best-effort, from cgroup probe)
-#
-# Returns 0 if at least one finding was emitted, 1 otherwise. Callers use
-# the return code to track per-detector "anything-detected" state instead
-# of going through a global tally.
+# Emit one finding per signal. Severity by signal type:
+#   running process / loaded kernel module / active service → HIGH
+#   install path / config file → MED
+# Returns 0 if at least one finding was emitted.
 report_agent() {
     local name="$1"
     local pids="$2"
@@ -573,7 +482,6 @@ report_agent() {
 
     local emitted=0
 
-    # ─── Process running → HIGH ───────────────────────────────
     if [ -n "$pids" ]; then
         local pid
         for pid in $pids; do
@@ -589,7 +497,6 @@ report_agent() {
         done
     fi
 
-    # ─── Install / config path present → MED ──────────────────
     if [ -n "$path_hits" ]; then
         local p
         for p in $path_hits; do
@@ -599,7 +506,6 @@ report_agent() {
         done
     fi
 
-    # ─── systemd unit reported active → HIGH ──────────────────
     if [ "$svc_active" = 'yes' ]; then
         print_finding 'HIGH' "${name}: systemd unit active" \
             "Source:  cgroup.procs has PIDs (system.slice)"
@@ -610,7 +516,6 @@ report_agent() {
     return 1
 }
 
-# Return existing paths from a space-separated list of candidates.
 existing_paths() {
     local p
     local out=''
@@ -634,7 +539,6 @@ detect_classic_agents() {
     local any=0
     local wazuh_seen=0
 
-    # ─── Wazuh ────────────────────────────────────────────────
     pids=$(pids_by_comm_regex '^wazuh-')
     paths=$(existing_paths /var/ossec /etc/wazuh-agent /var/ossec/etc/ossec.conf)
     svc='no'
@@ -645,8 +549,7 @@ detect_classic_agents() {
         wazuh_seen=1
     fi
 
-    # ─── OSSEC (Wazuh's ancestor; same path tree) ─────────────
-    # Only flag if wazuh-specific files were absent but ossec-specific present.
+    # OSSEC shares Wazuh's /var/ossec tree — only flag when Wazuh wasn't seen.
     pids=$(pids_by_comm_regex '^ossec-')
     paths=$(existing_paths /var/ossec/bin/ossec-agentd)
     svc='no'
@@ -655,7 +558,6 @@ detect_classic_agents() {
         report_agent 'OSSEC Agent' "$pids" "$paths" "$svc" && any=1
     fi
 
-    # ─── Splunk Universal Forwarder ───────────────────────────
     pids=$(pids_by_comm_regex '^splunkd$')
     paths=$(existing_paths /opt/splunkforwarder /opt/splunkforwarder/etc)
     svc='no'
@@ -663,7 +565,6 @@ detect_classic_agents() {
     service_is_active splunk && svc='yes'
     report_agent 'Splunk Universal Forwarder' "$pids" "$paths" "$svc" && any=1
 
-    # ─── Elastic Beats family ─────────────────────────────────
     local beat
     for beat in filebeat auditbeat metricbeat packetbeat heartbeat winlogbeat journalbeat; do
         pids=$(pids_by_comm_regex "^${beat}$")
@@ -673,7 +574,6 @@ detect_classic_agents() {
         report_agent "Elastic ${beat^}" "$pids" "$paths" "$svc" && any=1
     done
 
-    # ─── Fluentd / Fluent Bit / td-agent ──────────────────────
     pids=$(pids_by_comm_regex '^(fluentd|td-agent|ruby)$')
     paths=$(existing_paths /etc/fluentd /etc/td-agent /opt/td-agent)
     svc='no'
@@ -688,7 +588,6 @@ detect_classic_agents() {
     service_is_active fluent-bit && svc='yes'
     report_agent 'Fluent Bit' "$pids" "$paths" "$svc" && any=1
 
-    # ─── Logstash ─────────────────────────────────────────────
     pids=$(pids_by_comm_regex '^(logstash|java)$')
     # 'java' is too generic to count alone; require path or service.
     paths=$(existing_paths /etc/logstash /usr/share/logstash)
@@ -706,35 +605,30 @@ detect_classic_agents() {
         report_agent 'Logstash' "$filtered" "$paths" "$svc" && any=1
     fi
 
-    # ─── CrowdStrike Falcon Sensor ────────────────────────────
     pids=$(pids_by_comm_regex '^falcon-sensor$')
     paths=$(existing_paths /opt/CrowdStrike /opt/CrowdStrike/falconctl)
     svc='no'
     service_is_active falcon-sensor && svc='yes'
     report_agent 'CrowdStrike Falcon Sensor' "$pids" "$paths" "$svc" && any=1
 
-    # ─── Microsoft Defender for Endpoint (mdatp) ──────────────
     pids=$(pids_by_comm_regex '^(mdatp|wdavdaemon)$')
     paths=$(existing_paths /opt/microsoft/mdatp /etc/opt/microsoft/mdatp)
     svc='no'
     service_is_active mdatp && svc='yes'
     report_agent 'Microsoft Defender for Endpoint' "$pids" "$paths" "$svc" && any=1
 
-    # ─── SentinelOne ──────────────────────────────────────────
     pids=$(pids_by_comm_regex '^(sentinelone|sentineld|sentinelagent)$')
     paths=$(existing_paths /opt/sentinelone /opt/sentinelone/configuration)
     svc='no'
     service_is_active sentinelone && svc='yes'
     report_agent 'SentinelOne' "$pids" "$paths" "$svc" && any=1
 
-    # ─── Sysdig Agent / Secure ────────────────────────────────
     pids=$(pids_by_comm_regex '^(dragent|sysdig)$')
     paths=$(existing_paths /opt/draios /etc/draios)
     svc='no'
     service_is_active dragent && svc='yes'
     report_agent 'Sysdig Agent' "$pids" "$paths" "$svc" && any=1
 
-    # ─── Kaspersky Endpoint Security for Linux ────────────────
     pids=$(pids_by_comm_regex '^(kesl|klnagent)$')
     paths=$(existing_paths /opt/kaspersky /var/opt/kaspersky)
     svc='no'
@@ -742,28 +636,24 @@ detect_classic_agents() {
     service_is_active klnagent && svc='yes'
     report_agent 'Kaspersky Endpoint Security' "$pids" "$paths" "$svc" && any=1
 
-    # ─── osquery / fleet ─────────────────────────────────────
     pids=$(pids_by_comm_regex '^osqueryd$')
     paths=$(existing_paths /etc/osquery /var/osquery /opt/osquery)
     svc='no'
     service_is_active osqueryd && svc='yes'
     report_agent 'osquery (osqueryd)' "$pids" "$paths" "$svc" && any=1
 
-    # ─── NXLog ────────────────────────────────────────────────
     pids=$(pids_by_comm_regex '^nxlog$')
     paths=$(existing_paths /etc/nxlog /opt/nxlog)
     svc='no'
     service_is_active nxlog && svc='yes'
     report_agent 'NXLog' "$pids" "$paths" "$svc" && any=1
 
-    # ─── Trend Micro Deep Security / Vision One ───────────────
     pids=$(pids_by_comm_regex '^(ds_agent|dsa|tmccsf)$')
     paths=$(existing_paths /opt/ds_agent /opt/trendmicro)
     svc='no'
     service_is_active ds_agent && svc='yes'
     report_agent 'Trend Micro Endpoint Agent' "$pids" "$paths" "$svc" && any=1
 
-    # ─── ESET ELS / Endpoint ─────────────────────────────────
     pids=$(pids_by_comm_regex '^(esets|esets_daemon)$')
     paths=$(existing_paths /opt/eset /var/opt/eset)
     svc='no'
@@ -773,29 +663,20 @@ detect_classic_agents() {
     [ "$any" -eq 0 ] && print_info 'No classic agents detected.'
 }
 
-# ═════════════════════════════════════════════════════════════════════════
-# detect_syslog_forwarding
-# ═════════════════════════════════════════════════════════════════════════
-
 detect_syslog_forwarding() {
     print_section 'SYSLOG FORWARDING'
 
     local found=0
 
-    # ─── rsyslog ──────────────────────────────────────────────
+    # rsyslog remote targets: `@host:port` (UDP), `@@host:port` (TCP),
+    # `action(type="omfwd" target=...)`, omrelp.
     if [ -r /etc/rsyslog.conf ] || [ -d /etc/rsyslog.d ]; then
         local rsyslog_targets=''
-        # Forms we look for:
-        #   *.*  @host:514         (UDP)
-        #   *.*  @@host:514        (TCP)
-        #   action(type="omfwd" target="host" port="514" protocol="tcp")
         local f
         for f in /etc/rsyslog.conf /etc/rsyslog.d/*.conf; do
             [ -r "$f" ] || continue
-            # @-target lines.
             local line
             while IFS= read -r line; do
-                # Strip leading whitespace.
                 line="${line#"${line%%[![:space:]]*}"}"
                 case "$line" in
                     \#*|'') continue ;;
@@ -827,7 +708,6 @@ EOF
         fi
     fi
 
-    # ─── syslog-ng ────────────────────────────────────────────
     if [ -d /etc/syslog-ng ]; then
         local sng_targets=''
         local f
@@ -836,7 +716,6 @@ EOF
             [ -r "$f" ] && sng_files+=( "$f" )
         done
         if [ ${#sng_files[@]} -gt 0 ]; then
-            # grep across collected files (no shell exec, just one grep call).
             sng_targets=$(grep -hE 'destination[[:space:]]+[a-z0-9_]+[[:space:]]*\{|(network|tcp|udp|syslog)\(' \
                 "${sng_files[@]}" 2>/dev/null | head -10)
         fi
@@ -846,7 +725,6 @@ EOF
             local line
             while IFS= read -r line; do
                 [ -z "$line" ] && continue
-                # Trim leading whitespace
                 line="${line#"${line%%[![:space:]]*}"}"
                 evidence+=( "$line" )
             done <<EOF
@@ -856,7 +734,6 @@ EOF
         fi
     fi
 
-    # ─── systemd-journald ─────────────────────────────────────
     local journald_files=()
     [ -r /etc/systemd/journald.conf ] && journald_files+=( /etc/systemd/journald.conf )
     if [ -d /etc/systemd/journald.conf.d ]; then
@@ -888,10 +765,6 @@ EOF
         print_info 'No remote syslog forwarding configured.'
     fi
 }
-
-# ═════════════════════════════════════════════════════════════════════════
-# detect_auditd
-# ═════════════════════════════════════════════════════════════════════════
 
 detect_auditd() {
     print_section 'AUDITD'
@@ -983,10 +856,6 @@ detect_auditd() {
     fi
 }
 
-# ═════════════════════════════════════════════════════════════════════════
-# detect_ebpf_monitoring
-# ═════════════════════════════════════════════════════════════════════════
-
 # Map an eBPF program / pinned object name to a product, if recognisable.
 ebpf_attribute_name() {
     local n="$1"
@@ -1010,7 +879,6 @@ detect_ebpf_monitoring() {
 
     local any_finding=0
 
-    # ─── Level 2: host processes / files / systemd / lsmod ────
     # Run even in containers — covers cases where we share PID ns with host.
     local known_ebpf_regex='^(falco|tetragon|tracee|sysdig|dragent|cilium-agent|pixie|kindling|inspektor)'
     local pids
@@ -1033,7 +901,6 @@ detect_ebpf_monitoring() {
         done
     fi
 
-    # Filesystem install paths
     local p
     local ebpf_paths='/etc/falco /etc/tetragon /opt/tracee /opt/draios /etc/cilium /etc/sysdig-secure /opt/pixie'
     for p in $ebpf_paths; do
@@ -1054,8 +921,7 @@ detect_ebpf_monitoring() {
         any_finding=1
     done
 
-    # systemd unit files — native scan of well-known unit directories.
-    # No `systemctl list-units` dependency.
+    # systemd unit-file scan (no `systemctl list-units`).
     if is_standard_or_higher && ! is_in_container; then
         local sd uf bn
         for sd in /etc/systemd/system /run/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
@@ -1079,8 +945,6 @@ detect_ebpf_monitoring() {
         done
     fi
 
-    # Loaded kernel modules (some eBPF tools have aux modules; bpf itself is
-    # usually builtin so absence means nothing).
     if [ -r /proc/modules ]; then
         local mods
         mods=$(grep -iE '^(falco|tracee|sysdig|dragent)' /proc/modules 2>/dev/null || true)
@@ -1099,17 +963,8 @@ EOF
         fi
     fi
 
-    # ─── Native kernel-side eBPF inspection (no bpftool dependency) ──
-    # Sources we read directly:
-    #   /sys/fs/bpf/                    — pinned eBPF objects (programs/maps/links)
-    #   /sys/kernel/tracing/kprobe_events     (newer kernels — tracefs)
-    #   /sys/kernel/tracing/uprobe_events
-    #   /sys/kernel/debug/tracing/kprobe_events (older — debugfs)
-    #   /sys/kernel/debug/tracing/uprobe_events
-    # Some of these need root or CAP_SYS_ADMIN to read. We try anyway and
-    # silently fall through if denied.
-
-    # Pinned objects under /sys/fs/bpf
+    # /sys/fs/bpf pinned objects + tracefs probe events. Reads may need
+    # CAP_SYS_ADMIN; we silently fall through when denied.
     if [ -d /sys/fs/bpf ]; then
         local pinned
         pinned=$(find /sys/fs/bpf/ -mindepth 1 -maxdepth 4 \( -type f -o -type l \) 2>/dev/null | head -30)
@@ -1131,7 +986,7 @@ EOF
         fi
     fi
 
-    # kprobes — try tracefs first, then debugfs.
+    # tracefs first, then debugfs.
     local kprobe_src=''
     if [ -r /sys/kernel/tracing/kprobe_events ]; then
         kprobe_src='/sys/kernel/tracing/kprobe_events'
@@ -1139,11 +994,9 @@ EOF
         kprobe_src='/sys/kernel/debug/tracing/kprobe_events'
     fi
     if [ -n "$kprobe_src" ]; then
-        # `grep -c` already prints '0' on empty match but returns exit 1
-        # in that case — so we ignore exit status and only look at stdout.
-        # The previous `|| printf '0'` form appended a SECOND '0' onto a
-        # value that was already '0\n', producing 'kp_count="0\n0"' which
-        # broke the arithmetic test below.
+        # `grep -c` exits 1 on zero matches but still prints '0' — keep
+        # stdout, ignore exit status. (Earlier `|| printf '0'` form added
+        # a second '0' and broke the arithmetic test.)
         local kp_count
         kp_count=$(grep -c . "$kprobe_src" 2>/dev/null)
         [ -z "$kp_count" ] && kp_count=0
@@ -1157,7 +1010,6 @@ EOF
         fi
     fi
 
-    # uprobes — same dual location.
     local uprobe_src=''
     if [ -r /sys/kernel/tracing/uprobe_events ]; then
         uprobe_src='/sys/kernel/tracing/uprobe_events'
@@ -1178,8 +1030,7 @@ EOF
         fi
     fi
 
-    # ─── Level 1: indirect indicators (unprivileged container) ─
-    # Only emit these if direct evidence did not surface above.
+    # Indirect indicators (container fallback only).
     if [ "$any_finding" -eq 0 ] && is_in_container; then
         if [ "$CTX_SECCOMP_MODE" = 'filter' ] || [ "$CTX_SECCOMP_MODE" = 'strict' ]; then
             print_finding 'LOW' 'Indirect indicator: active seccomp filter' \
@@ -1213,23 +1064,14 @@ EOF
     fi
 }
 
-# ═════════════════════════════════════════════════════════════════════════
-# detect_scheduled_jobs
-# ═════════════════════════════════════════════════════════════════════════
-
 detect_scheduled_jobs() {
     print_section 'SCHEDULED JOBS'
 
     local any=0
-    # Outbound HTTP / reverse-shell indicators in cron actions. Earlier
-    # versions also matched bare `base64 -d`, but that caused false
-    # positives on legitimate vendor installers (Chrome's cron.daily job
-    # uses `base64 -d > .../google-chrome.gpg` to decode an inline GPG
-    # signing key — not exfil). We now only flag base64 when it is
-    # decoded INTO a shell (pipe to sh/bash/python/exec/eval).
+    # base64 alone matches legit installers (e.g. Chrome's GPG key decode),
+    # so require base64 → shell pipe to count as exfil signal.
     local susp_regex='(curl|wget|nc[[:space:]]|/dev/tcp/|base64[[:space:]]+-d[[:space:]].*\|[[:space:]]*(sh|bash|python|exec|eval))'
 
-    # System cron directories
     local d
     for d in /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly; do
         [ -d "$d" ] || continue
@@ -1275,7 +1117,6 @@ EOF
         fi
     fi
 
-    # User crontabs (only root can read all of them)
     if is_root; then
         local dir
         for dir in /var/spool/cron/crontabs /var/spool/cron; do
@@ -1304,13 +1145,9 @@ EOF
             done
         done
     elif ! is_stealth; then
-        # Own crontab — try to read the spool file directly. On most distros
-        # this is readable only by root (mode 1730 root:crontab), so the
-        # check usually no-ops for unprivileged users. We do NOT shell out
-        # to `crontab -l` (no cronie dependency) and we use a native
-        # /etc/passwd lookup for the username (no `id -un` exec).
-        # Skipped entirely in stealth — /etc/passwd reads can show up in
-        # user-enumeration detection rules.
+        # Own crontab — /var/spool/cron/* is usually 1730 root:crontab, so
+        # this no-ops for unprivileged users. Gated off in stealth because
+        # /etc/passwd lookup itself is a recon signal.
         local user own
         user=$(get_username_for_uid "$(get_self_uid)")
         if [ "$user" != '?' ]; then
@@ -1338,7 +1175,7 @@ EOF
         fi
     fi
 
-    # systemd timers — native scan of unit directories. No `systemctl list-timers`.
+    # systemd timers — file-glob, no `systemctl list-timers`.
     if is_standard_or_higher; then
         local sd tf bn unit_file
         for sd in /etc/systemd/system /run/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
@@ -1346,7 +1183,6 @@ EOF
             for tf in "$sd"/*.timer; do
                 [ -f "$tf" ] || continue
                 bn="${tf##*/}"
-                # Find paired service file. Same directory first, then siblings.
                 unit_file=''
                 local svc_name="${bn%.timer}.service"
                 local sd2
@@ -1376,13 +1212,8 @@ EOF
     fi
 }
 
-# ═════════════════════════════════════════════════════════════════════════
-# detect_network_conns
-# ═════════════════════════════════════════════════════════════════════════
-
-# Convert a hex IPv4 address (8 hex chars from /proc/net/tcp) to dotted form.
-# The kernel prints s_addr as %08X — on little-endian hosts that means the
-# bytes appear in reverse order, so we read them tail-first.
+# Kernel prints s_addr as %08X — on little-endian hosts the bytes appear
+# reversed, so we read tail-first.
 decode_hex_ipv4() {
     local hex="$1"
     [ "${#hex}" -eq 8 ] || { printf '%s' "$hex"; return; }
@@ -1393,11 +1224,9 @@ decode_hex_ipv4() {
     printf '%d.%d.%d.%d' "$b1" "$b2" "$b3" "$b4"
 }
 
-# Convert a hex IPv6 address (32 hex chars from /proc/net/tcp6) to colon form.
 # Kernel prints four __be32 words as %08X each; on little-endian hosts every
-# 32-bit chunk has its bytes reversed, so we byte-swap chunk-by-chunk before
-# regrouping into eight 16-bit fields. No RFC 5952 compression — readability
-# in plain text trumps cleverness here.
+# 32-bit chunk has reversed bytes — byte-swap each chunk before regrouping
+# into eight 16-bit fields. No RFC 5952 compression.
 decode_hex_ipv6() {
     local hex="$1"
     [ "${#hex}" -eq 32 ] || { printf '%s' "$hex"; return; }
@@ -1430,7 +1259,6 @@ siem_port_label() {
     esac
 }
 
-# Set of SIEM ports we flag. Mirror of $SIEM_PORTS as a case glob list.
 is_siem_port() {
     case "$1" in
         514|601|1514|1515|5044|5985|5986|6514|8089|9200|9243|9997|24224|2003|4317|4318) return 0 ;;
@@ -1438,10 +1266,9 @@ is_siem_port() {
     return 1
 }
 
-# Populate a global "INODE_TO_PID" array by scanning /proc/*/fd/* for
-# socket:[INODE] symlinks. Restricted to a given set of interesting inodes
-# (newline-separated) to keep the scan cheap.
-# Outputs: writes pairs as lines "INODE PID EXE COMM" to stdout.
+# For a list of interesting socket inodes (newline-separated), scan
+# /proc/*/fd for matching socket:[INODE] symlinks and emit
+# "INODE PID EXE COMM" lines.
 attribute_inodes() {
     local interested="$1"
     [ -z "$interested" ] && return 0
@@ -1449,7 +1276,6 @@ attribute_inodes() {
     local pid_dir fd link inode
     for pid_dir in /proc/[0-9]*; do
         [ -d "$pid_dir/fd" ] || continue
-        # Some PIDs disappear mid-scan; readlink failures are ignored.
         for fd in "$pid_dir"/fd/*; do
             [ -L "$fd" ] || continue
             link=$(readlink "$fd" 2>/dev/null) || continue
@@ -1484,12 +1310,10 @@ detect_network_conns() {
         return
     fi
 
-    # Pass 1 — read /proc/net/tcp and /proc/net/tcp6, collect ESTAB
-    # connections whose PEER port is on our SIEM-port watchlist.
-    # Columns of /proc/net/tcp{,6}:
-    #   sl  local_address  rem_address  st  tx_queue:rx_queue  tr:tm->when  retrnsmt  uid  timeout  inode  ...
-    # state code 01 = TCP_ESTABLISHED.
-    local found=''            # multi-line: "inode|peer_str|port|label|src"
+    # /proc/net/tcp{,6} columns:
+    #   sl  local_address  rem_address  st  tx_q:rx_q  tr:tm  retrnsmt  uid  timeout  inode  ...
+    # State 01 = TCP_ESTABLISHED. Lines are "inode|peer|port|label|src".
+    local found=''
     local interested_inodes=''
     local f src_label
     for f in /proc/net/tcp /proc/net/tcp6; do
@@ -1500,11 +1324,8 @@ detect_network_conns() {
         esac
         local line
         while IFS= read -r line; do
-            # Skip header line which always contains "local_address".
             case "$line" in *local_address*) continue ;; esac
-            # Defensive: skip blank lines.
             [ -z "$line" ] && continue
-            # Tokenize into positional params for cheap field access.
             # shellcheck disable=SC2086
             set -- $line
             [ "$#" -ge 10 ] || continue
@@ -1533,7 +1354,6 @@ ${inode}"
         done < "$f"
     done
 
-    # Strip leading newline.
     found="${found#$'\n'}"
     interested_inodes="${interested_inodes#$'\n'}"
 
@@ -1542,12 +1362,10 @@ ${inode}"
         return
     fi
 
-    # Pass 2 — best-effort process attribution. Walking /proc/*/fd as a
-    # non-root user only sees our own sockets; under root we see everyone.
+    # /proc/*/fd as non-root only sees our own sockets — best-effort.
     local attr_lines
     attr_lines=$(attribute_inodes "$interested_inodes")
 
-    # Pass 3 — emit one finding per matched connection.
     local entry
     while IFS= read -r entry; do
         [ -z "$entry" ] && continue
@@ -1586,24 +1404,18 @@ ${found}
 EOF
 }
 
-# ═════════════════════════════════════════════════════════════════════════
-# detect_cloud_agents
-# ═════════════════════════════════════════════════════════════════════════
-
 detect_cloud_agents() {
     print_section 'CLOUD TELEMETRY AGENTS'
 
     local pids paths svc
     local any=0
 
-    # AWS CloudWatch Agent
     pids=$(pids_by_comm_regex '^amazon-cloudwa|^cloudwatch-agen')
     paths=$(existing_paths /opt/aws/amazon-cloudwatch-agent /etc/amazon/amazon-cloudwatch-agent)
     svc='no'
     service_is_active amazon-cloudwatch-agent && svc='yes'
     report_cloud 'AWS CloudWatch Agent' "$pids" "$paths" "$svc" && any=1
 
-    # Azure Monitor Agent (AMA) and legacy OMS Agent
     pids=$(pids_by_comm_regex '^(omsagent|azuremonitoragent|mdsd|amacoreagent)$')
     paths=$(existing_paths /etc/opt/microsoft/omsagent /etc/opt/microsoft/azuremonitoragent /opt/microsoft/azuremonitoragent)
     svc='no'
@@ -1611,7 +1423,6 @@ detect_cloud_agents() {
     service_is_active azuremonitoragent && svc='yes'
     report_cloud 'Azure Monitor Agent (AMA/OMS)' "$pids" "$paths" "$svc" && any=1
 
-    # Google Cloud Ops Agent
     pids=$(pids_by_comm_regex '^(google_cloud_o|google-cloud-o|otelopscol|fluent-bit)$')
     paths=$(existing_paths /etc/google-cloud-ops-agent /opt/google-cloud-ops-agent)
     svc='no'
@@ -1620,7 +1431,7 @@ detect_cloud_agents() {
         report_cloud 'Google Cloud Ops Agent' "$pids" "$paths" "$svc" && any=1
     fi
 
-    # Datadog Agent — filter PIDs to those whose exe lives under datadog-agent
+    # `agent` is a generic comm name — filter to exes under datadog-agent.
     pids=$(pids_by_comm_regex '^(datadog-agent|trace-agent|process-agent|system-probe|agent)$')
     paths=$(existing_paths /etc/datadog-agent /opt/datadog-agent)
     svc='no'
@@ -1639,14 +1450,12 @@ detect_cloud_agents() {
         report_cloud 'Datadog Agent' "$filtered" "$paths" "$svc" && any=1
     fi
 
-    # New Relic Infrastructure
     pids=$(pids_by_comm_regex '^(newrelic-infra|nri-)')
     paths=$(existing_paths /etc/newrelic-infra /var/db/newrelic-infra)
     svc='no'
     service_is_active newrelic-infra && svc='yes'
     report_cloud 'New Relic Infrastructure' "$pids" "$paths" "$svc" && any=1
 
-    # Splunk OpenTelemetry Collector / Otel collector
     pids=$(pids_by_comm_regex '^(otelcol|otelcol-contrib|splunk-otel-co)')
     paths=$(existing_paths /etc/otel /etc/otel-collector /etc/splunk-otel-collector)
     svc='no'
@@ -1657,8 +1466,6 @@ detect_cloud_agents() {
     [ "$any" -eq 0 ] && print_info 'No cloud telemetry agents detected.'
 }
 
-# Same shape as report_agent. Returns 0 if any finding emitted, 1 otherwise.
-# Emits one finding per signal (no aggregation).
 report_cloud() {
     local name="$1"
     local pids="$2"
@@ -1751,7 +1558,6 @@ EOF
 }
 
 parse_args() {
-    # Mutual exclusion: only one of --stealth / --standard / --full.
     local mode_count=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -1781,7 +1587,6 @@ parse_args() {
         exit 2
     fi
 
-    # --full without root → warn and fall back to --standard.
     if [ "$MODE" = "$MODE_FULL" ] && ! is_root; then
         printf '[!] --full requires root; falling back to --standard\n' >&2
         MODE="$MODE_STANDARD"
@@ -1804,15 +1609,12 @@ main() {
     print_banner
 
     print_info "Mode:         ${MODE}"
-    # Timestamp: bash builtin, no `date` exec.
     local ts
     printf -v ts '%(%Y-%m-%d %H:%M:%S)T' -1
     print_info "Started:      ${ts}"
 
-    # Identity / hostname disclosure — gated by stealth mode.
-    # /etc/hostname and /etc/passwd reads ARE flagged by host-fingerprint
-    # detection rules, so we skip them entirely in stealth. /proc/self/*
-    # is implicit per-process state and not a fingerprint indicator.
+    # Identity disclosure gated off in stealth — /etc/hostname and
+    # /etc/passwd reads are host-fingerprint signals.
     if ! is_stealth; then
         local uid user_label
         uid=$(get_self_uid)
@@ -1825,7 +1627,7 @@ main() {
         print_info "Hostname:     $(get_hostname_native)"
     fi
 
-    # Context detection runs first — every detector may consult its results.
+
     detect_environment
     detect_capabilities
     print_context

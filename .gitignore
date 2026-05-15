@@ -1,45 +1,4 @@
-# ─── Dev / test wrappers (contain private VM info) ───────────────
-# These leak SSH key paths, host IPs, and the test-VM username. They
-# are local dev affordances, not user-facing artifacts.
 .win-ssh.sh
 .win-scp.sh
 .win-test.sh
 .htaudit-remote.env
-
-# ─── Output captures and ad-hoc reports ──────────────────────────
-# Anyone running `./htaudit.sh > report.txt` ends up with a file
-# named like this in the repo dir; never commit them.
-output.txt
-report.txt
-*.report
-*.audit.txt
-out_cmd.txt
-out_sp.txt
-out1.txt
-out2.txt
-out3.txt
-probe*.ps1
-
-# ─── OS metadata ─────────────────────────────────────────────────
-.DS_Store
-Thumbs.db
-desktop.ini
-
-# ─── Editor / IDE ────────────────────────────────────────────────
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-.\#*
-\#*\#
-
-# ─── Local working copies ────────────────────────────────────────
-*.bak
-*.orig
-*.tmp
-*.rej
-
-# ─── PowerShell module / NuGet leftovers ─────────────────────────
-PSScriptAnalyzer/
-packages/
